@@ -69,6 +69,25 @@ const zero = L.scorePool(pool({ liquidityUsd: 0, volume24hUsd: 0, buys24h: 0, se
 check('all-zero pool does not NaN', Number.isFinite(zero.score) && zero.score >= 0 && zero.score <= 100, String(zero.score));
 check('score always within 0..100', [healthy, thin, vertical, crashing, zero].every((s) => s.score >= 0 && s.score <= 100));
 
+console.log('— Gemini-review fixes —');
+const unknownAge = L.scorePool(pool({ poolAgeHours: null }));
+const knownOld = L.scorePool(pool());
+check('unknown pool age flagged', unknownAge.flags.some((f) => /age unknown/i.test(f.text)));
+check('unknown age maturity points below <24h pool (3)',
+  unknownAge.parts.find((x) => x.label === 'Pool maturity').points < 3);
+check('unknown age scores below known-old pool', unknownAge.score < knownOld.score);
+const zeroTraders = L.scorePool(pool({ uniqueTraders24h: 0 }));
+check('zero traders flagged', zeroTraders.flags.some((f) => /No unique traders/.test(f.text)));
+const authActive = L.scorePool(pool(), { mintAuthority: 'MintAuth111', freezeAuthority: 'Freeze111' });
+check('active mint authority flagged high', authActive.flags.some((f) => f.level === 'high' && /Mint authority is ACTIVE/.test(f.text)));
+check('active freeze authority flagged', authActive.flags.some((f) => /Freeze authority is ACTIVE/.test(f.text)));
+check('authority risk lowers score', authActive.score < knownOld.score, authActive.score + ' vs ' + knownOld.score);
+const authRevoked = L.scorePool(pool(), { mintAuthority: null, freezeAuthority: null });
+check('revoked authorities add no flag/score change', authRevoked.score === knownOld.score && !authRevoked.flags.some((f) => /authority is ACTIVE/.test(f.text)));
+check('no onchain data adds no authority flag', !knownOld.flags.some((f) => /authority is ACTIVE/.test(f.text)));
+check('fmtUsd negative', L.fmtUsd(-2526667) === '-$2.53M' && L.fmtUsd(-0.5) === '-$0.5000', L.fmtUsd(-2526667) + ' ' + L.fmtUsd(-0.5));
+check('report escapes pipe in pool name', L.buildReport(pool({ name: 'A|B / SOL' }), healthy, null).includes('A\\|B'));
+
 console.log('— formatting & report —');
 check('fmtUsd millions', L.fmtUsd(2526667) === '$2.53M');
 check('fmtUsd thousands', L.fmtUsd(346423) === '$346.4K');

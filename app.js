@@ -13,6 +13,9 @@
     pools: [],          // normalised + scored
     source: 'demo',     // 'demo' | 'live'
     watchlist: load('ls_watchlist', []),
+    // Full pool objects for watched pools, so the watchlist survives tab
+    // switches / rescans that no longer contain the pool.
+    watchCache: load('ls_watch_cache', {}),
     current: null,      // pool open in drawer
     onchain: null,
   };
@@ -54,34 +57,82 @@
     megafilter: '/onchain/pools/megafilter?networks=solana&sort=h24_volume_usd_desc',
   };
 
+  function cacheWatched(pools) {
+    let changed = false;
+    pools.forEach((p) => {
+      if (!state.watchlist.includes(p.poolAddress)) return;
+      const copy = Object.assign({}, p); delete copy._score;
+      copy._savedAt = Date.now();
+      state.watchCache[p.poolAddress] = copy; changed = true;
+    });
+    if (changed) save('ls_watch_cache', state.watchCache);
+  }
+
+  function watchedPools() {
+    const byAddr = {};
+    state.pools.forEach((p) => { byAddr[p.poolAddress] = p; });
+    return state.watchlist.map((addr) => {
+      if (byAddr[addr]) return byAddr[addr];
+      const cached = state.watchCache[addr];
+      if (!cached) return null;
+      const p = Object.assign({}, cached);
+      // Age the cached snapshot so maturity does not freeze at save time.
+      if (p.poolAgeHours !== null && p.poolAgeHours !== undefined && p._savedAt)
+        p.poolAgeHours += Math.max(0, (Date.now() - p._savedAt) / 3600000);
+      delete p._savedAt;
+      p._score = L.scorePool(p);
+      return p;
+    }).filter(Boolean);
+  }
+
+  function loadDemoPools() {
+    const raw = window.SAMPLE_POOLS || { data: [] };
+    const now = Date.now();
+    state.pools = (raw.data || []).map((r) => {
+      const p = L.normalizePool(r, now);
+      p._score = L.scorePool(p);
+      return p;
+    });
+    state.source = 'demo';
+    cacheWatched(state.pools);
+  }
+
   async function scan() {
     setStatus('Scanning Solana pools…');
     try {
-      let raw;
       if (state.mode === 'watchlist') {
-        raw = state.pools.length ? null : (window.SAMPLE_POOLS || { data: [] });
-        if (!raw) { render(); setStatus(watchStatus()); return; }
-        state.source = apiConfig() ? state.source : 'demo';
-      } else if (apiConfig()) {
-        raw = await cgFetch(MODE_PATHS[state.mode]);
-        state.source = 'live';
-      } else {
-        raw = window.SAMPLE_POOLS || { data: [] };
-        state.source = 'demo';
+        // Legacy watchlists (addresses only, no cache) get one demo/live
+        // scan to populate the cache; afterwards the cache is the source.
+        if (!state.pools.length && !Object.keys(state.watchCache).length) loadDemoPools();
+        render(); setStatus(watchStatus()); return;
       }
-      const now = Date.now();
-      state.pools = (raw.data || []).map((r) => {
-        const p = L.normalizePool(r, now);
-        p._score = L.scorePool(p);
-        return p;
-      });
+      if (apiConfig()) {
+        const raw = await cgFetch(MODE_PATHS[state.mode]);
+        const now = Date.now();
+        state.pools = (raw.data || []).map((r) => {
+          const p = L.normalizePool(r, now);
+          p._score = L.scorePool(p);
+          return p;
+        });
+        state.source = 'live';
+        cacheWatched(state.pools);
+      } else {
+        loadDemoPools();
+      }
       render();
       setStatus(state.source === 'live'
         ? 'Live scan · ' + state.pools.length + ' Solana pools · Data by CoinGecko API · ' + new Date().toLocaleTimeString()
         : 'Demo Mode · bundled CoinGecko snapshot (' + state.pools.length + ' pools). Paste your API key above for live scans.');
     } catch (e) {
-      setStatus(e.message, true);
-      if (!state.pools.length) { $('results').innerHTML = ''; $('brief').innerHTML = '<h2>Scan failed</h2><p>' + esc(e.message) + '</p><p class="muted">Your watchlist and Demo Mode still work — clear the key to return to the snapshot.</p>'; }
+      if (!state.pools.length) {
+        // Wrong key / 429 / unreachable on first scan: fall back to the
+        // Demo snapshot instead of an empty page, error stays visible.
+        loadDemoPools();
+        render();
+        setStatus(e.message + ' Showing the Demo Mode snapshot meanwhile — fix the key and rescan for live data.', true);
+      } else {
+        setStatus(e.message, true);
+      }
     }
   }
 
@@ -98,8 +149,7 @@
   }
 
   function visiblePools() {
-    let list = state.pools.slice();
-    if (state.mode === 'watchlist') list = list.filter((p) => state.watchlist.includes(p.poolAddress));
+    let list = state.mode === 'watchlist' ? watchedPools() : state.pools.slice();
     const minLiq = Number($('minLiq').value || 0);
     list = list.filter((p) => p.liquidityUsd >= minLiq);
     const q = $('search').value.trim().toLowerCase();
@@ -174,22 +224,37 @@
 
   function toggleWatch(p) {
     const i = state.watchlist.indexOf(p.poolAddress);
-    if (i >= 0) state.watchlist.splice(i, 1); else state.watchlist.push(p.poolAddress);
+    if (i >= 0) { state.watchlist.splice(i, 1); delete state.watchCache[p.poolAddress]; }
+    else {
+      state.watchlist.push(p.poolAddress);
+      const copy = Object.assign({}, p); delete copy._score;
+      copy._savedAt = Date.now();
+      state.watchCache[p.poolAddress] = copy;
+    }
     save('ls_watchlist', state.watchlist);
+    save('ls_watch_cache', state.watchCache);
     render();
   }
 
   /* ---------- Drawer: CoinGecko detail + Solana verification ---------- */
 
   async function rpc(method, params) {
-    const res = await fetch(SOLANA_RPC, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    });
-    if (!res.ok) throw new Error('Solana RPC HTTP ' + res.status);
-    const j = await res.json();
-    if (j.error) throw new Error('Solana RPC: ' + (j.error.message || j.error.code));
-    return j.result;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const res = await fetch(SOLANA_RPC, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error('Solana RPC HTTP ' + res.status);
+      const j = await res.json();
+      if (j.error) throw new Error('Solana RPC: ' + (j.error.message || j.error.code));
+      return j.result;
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Solana RPC timed out after 15s (' + method + ')');
+      throw e;
+    } finally { clearTimeout(timer); }
   }
 
   async function verifyOnSolana(p) {
@@ -202,8 +267,9 @@
     out.mintAuthority = parsed.mintAuthority || null;
     out.freezeAuthority = parsed.freezeAuthority || null;
     const supply = await rpc('getTokenSupply', [p.mint]);
-    const ui = supply && supply.value && supply.value.uiAmount;
-    out.supplyUi = ui ? Number(ui).toLocaleString(undefined, { maximumFractionDigits: 0 }) : '—';
+    const ui = supply && supply.value ? supply.value.uiAmount : null;
+    out.supplyUi = (ui === null || ui === undefined)
+      ? '—' : Number(ui).toLocaleString(undefined, { maximumFractionDigits: 0 });
     try {
       const largest = await rpc('getTokenLargestAccounts', [p.mint]);
       const top = largest && largest.value && largest.value[0];
@@ -232,6 +298,12 @@
     ctx.stroke();
   }
 
+  function scoreBoxHtml(s) {
+    return '<h3>Scout score ' + s.score + '/100 — breakdown</h3>' +
+      s.parts.map((x) => '<div class="part"><span>' + esc(x.label) + '</span><div class="bar"><i style="width:' + (x.max > 0 ? Math.max(0, Math.round((x.points / x.max) * 100)) : 0) + '%"></i></div><span>' + x.points + '/' + x.max + '</span></div>').join('') +
+      (s.flags.length ? '<h3>Risk flags</h3><ul class="flags">' + s.flags.map((f) => '<li class="' + f.level + '">' + esc(f.text) + '</li>').join('') + '</ul>' : '<h3>Risk flags</h3><p>None triggered.</p>');
+  }
+
   async function openDrawer(p) {
     state.current = p; state.onchain = null;
     const s = p._score;
@@ -240,9 +312,7 @@
       '<h2 id="drawerTitle">' + esc(p.name) + '</h2>' +
       '<p class="mono">pool ' + esc(p.poolAddress) + '<br>mint ' + esc(p.mint) + '</p>' +
       '<p class="verdict">' + esc(L.verdict(p, s)) + '</p>' +
-      '<h3>Scout score ' + s.score + '/100 — breakdown</h3>' +
-      s.parts.map((x) => '<div class="part"><span>' + esc(x.label) + '</span><div class="bar"><i style="width:' + Math.round((x.points / x.max) * 100) + '%"></i></div><span>' + x.points + '/' + x.max + '</span></div>').join('') +
-      (s.flags.length ? '<h3>Risk flags</h3><ul class="flags">' + s.flags.map((f) => '<li class="' + f.level + '">' + esc(f.text) + '</li>').join('') + '</ul>' : '<h3>Risk flags</h3><p>None triggered.</p>') +
+      '<div id="scoreBox">' + scoreBoxHtml(s) + '</div>' +
       '<h3>Market (CoinGecko onchain)</h3><table>' +
       row('Price', L.fmtUsd(p.priceUsd)) + row('Liquidity', L.fmtUsd(p.liquidityUsd)) +
       row('24h volume', L.fmtUsd(p.volume24hUsd) + ' (' + s.turnover + 'x liquidity)') +
@@ -257,7 +327,9 @@
       '<textarea class="report" id="reportBox" readonly>' + esc(L.buildReport(p, s, null)) + '</textarea>' +
       '<div class="pool-actions" style="margin-top:10px"><button class="btn" id="copyReport">Copy report</button>' +
       '<button class="btn" id="downloadReport">Download .md</button>' +
-      '<a class="btn" target="_blank" rel="noopener" href="https://solscan.io/token/' + encodeURIComponent(p.mint) + '">Solscan ↗</a></div>';
+      '<a class="btn" target="_blank" rel="noopener" href="https://solscan.io/token/' + encodeURIComponent(p.mint) + '">Solscan ↗</a>' +
+      '<a class="btn" target="_blank" rel="noopener" href="https://www.geckoterminal.com/solana/pools/' + encodeURIComponent(p.poolAddress) + '">GeckoTerminal ↗</a>' +
+      '<a class="btn" target="_blank" rel="noopener" href="https://jup.ag/tokens/' + encodeURIComponent(p.mint) + '">Jupiter ↗</a></div>';
 
     $('copyReport').addEventListener('click', async () => {
       try { await navigator.clipboard.writeText($('reportBox').value); $('copyReport').textContent = 'Copied ✓'; }
@@ -267,7 +339,7 @@
       const blob = new Blob([$('reportBox').value], { type: 'text/markdown' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'longtail-scout-' + p.symbol.replace(/[^\w-]+/g, '') + '.md';
+      a.download = 'longtail-scout-' + (p.symbol.replace(/[^\w-]+/g, '') || 'pool') + '.md';
       a.click(); URL.revokeObjectURL(a.href);
     });
 
@@ -275,17 +347,25 @@
     if (apiConfig()) {
       cgFetch('/onchain/networks/solana/pools/' + encodeURIComponent(p.poolAddress) + '/ohlcv/hour?limit=24')
         .then((j) => {
+          if (state.current !== p) return; // drawer moved on; drop stale result
           const list = (((j.data || {}).attributes) || {}).ohlcv_list || [];
           $('chartBox').innerHTML = '<canvas class="chart" id="ohlcvChart"></canvas><p class="muted">Hourly closes, last 24h · Data by CoinGecko API</p>';
           drawChart($('ohlcvChart'), list.slice().reverse());
         })
-        .catch((e) => { $('chartBox').innerHTML = '<p class="muted">OHLCV unavailable: ' + esc(e.message) + '</p>'; });
+        .catch((e) => { if (state.current === p) $('chartBox').innerHTML = '<p class="muted">OHLCV unavailable: ' + esc(e.message) + '</p>'; });
     }
 
     // Solana verification always runs (public RPC, no key, no wallet).
     try {
       const oc = await verifyOnSolana(p);
+      if (state.current !== p) return; // drawer moved on; drop stale result
       state.onchain = oc;
+      // Fold verified authority risk into the score/flags/report. This only
+      // runs on a successful RPC check, so a failed check never misjudges.
+      const s2 = L.scorePool(p, oc);
+      p._score = s2;
+      $('scoreBox').innerHTML = scoreBoxHtml(s2) +
+        '<p class="muted">Score updated with the on-chain authority check below.</p>';
       $('chainBox').innerHTML =
         '<p>' +
         '<span class="badge ok">' + esc(oc.program) + '</span>' +
@@ -298,9 +378,10 @@
         (oc.mintAuthority ? '<p class="muted">An active mint authority means supply can still be inflated by that wallet — a classic long-tail rug vector.</p>' : '') +
         (oc.freezeAuthority ? '<p class="muted">An active freeze authority means that wallet can freeze token accounts.</p>' : '') +
         oc.notes.map((n) => '<p class="muted">' + esc(n) + '</p>').join('');
-      $('reportBox').value = L.buildReport(p, s, oc);
+      $('reportBox').value = L.buildReport(p, s2, oc);
     } catch (e) {
-      $('chainBox').innerHTML = '<p class="muted">Solana verification failed: ' + esc(e.message) + ' Market data above is unaffected.</p>';
+      if (state.current === p)
+        $('chainBox').innerHTML = '<p class="muted">Solana verification failed: ' + esc(e.message) + ' Market data and score above are unaffected (authority risk not scored without a successful check).</p>';
     }
   }
 
@@ -315,9 +396,10 @@
   }));
   ['minLiq', 'sortBy', 'search'].forEach((id) => $(id).addEventListener('input', render));
   $('rescan').addEventListener('click', scan);
-  $('drawerClose').addEventListener('click', () => { $('drawer').hidden = true; });
-  $('drawer').addEventListener('click', (e) => { if (e.target === $('drawer')) $('drawer').hidden = true; });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('drawer').hidden = true; });
+  function closeDrawer() { $('drawer').hidden = true; state.current = null; }
+  $('drawerClose').addEventListener('click', closeDrawer);
+  $('drawer').addEventListener('click', (e) => { if (e.target === $('drawer')) closeDrawer(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
 
   $('saveKey').addEventListener('click', () => {
     const key = $('apiKey').value.trim();
@@ -333,6 +415,9 @@
     scan();
   });
 
+  // Restore the saved key type so a Demo key is never re-saved as Pro.
+  const savedKeyType = localStorage.getItem('ls_cg_key_type');
+  if (savedKeyType === 'demo' || savedKeyType === 'pro') $('keyType').value = savedKeyType;
   if (apiConfig()) $('keyHint').innerHTML = 'A CoinGecko key is saved in this browser. Live scans are on — <strong>Data by CoinGecko API</strong>.';
   scan();
 })();

@@ -50,7 +50,10 @@
 
   // Agent scoring: 0-100 "scout score" (opportunity quality) plus risk flags.
   // Every component is explainable — the UI shows the breakdown, no black box.
-  function scorePool(p) {
+  // onchain (optional): verified Solana mint facts {mintAuthority, freezeAuthority}.
+  // Only pass it when RPC verification actually succeeded — a failed check
+  // must never be scored as if an authority were active (or revoked).
+  function scorePool(p, onchain) {
     const parts = [];
     const flags = [];
 
@@ -73,8 +76,10 @@
     // Trader breadth (0-15): unique traders in 24h, log scale.
     const breadth = clamp((Math.log10(Math.max(p.uniqueTraders24h, 1)) / 4) * 15, 0, 15);
     parts.push({ label: 'Trader breadth', points: round1(breadth), max: 15 });
-    if (p.uniqueTraders24h > 0 && p.uniqueTraders24h < 50)
-      flags.push({ level: 'med', text: 'Very few unique traders in 24h — a handful of wallets drive this market.' });
+    if (p.uniqueTraders24h < 50)
+      flags.push({ level: 'med', text: p.uniqueTraders24h === 0
+        ? 'No unique traders recorded in 24h — either dead or the data is missing; treat breadth as zero.'
+        : 'Very few unique traders in 24h — a handful of wallets drive this market.' });
 
     // Buy pressure (0-15): buys vs sells share, centred at 50%.
     const totalTx = p.buys24h + p.sells24h;
@@ -95,8 +100,11 @@
     parts.push({ label: 'Momentum quality', points: round1(clamp(mom, 0, 15)), max: 15 });
 
     // Pool maturity (0-10): brand-new pools are where rugs live.
-    let agePts = 5;
-    if (p.poolAgeHours !== null) {
+    // Unknown age scores below a known <24h pool: unverified is not mid-pack.
+    let agePts = 1;
+    if (p.poolAgeHours === null || p.poolAgeHours === undefined) {
+      flags.push({ level: 'med', text: 'Pool age unknown — maturity is unverified, so it is scored conservatively.' });
+    } else {
       if (p.poolAgeHours < 1) { agePts = 0; flags.push({ level: 'high', text: 'Pool is under 1 hour old — maximum rug risk window.' }); }
       else if (p.poolAgeHours < 24) { agePts = 3; flags.push({ level: 'med', text: 'Pool is under a day old — track record is still forming.' }); }
       else if (p.poolAgeHours < 24 * 7) agePts = 6;
@@ -108,6 +116,14 @@
     // FDV vs liquidity: a huge valuation on a puddle of liquidity is fragile.
     if (p.fdvUsd > 0 && p.liquidityUsd > 0 && p.fdvUsd / p.liquidityUsd > 50)
       flags.push({ level: 'med', text: 'FDV is ' + Math.round(p.fdvUsd / p.liquidityUsd) + 'x the liquidity — valuation rests on very little real depth.' });
+
+    // Verified on-chain authority risk (only when RPC check succeeded).
+    if (onchain) {
+      if (onchain.mintAuthority)
+        flags.push({ level: 'high', text: 'Mint authority is ACTIVE on Solana — that wallet can still inflate supply.' });
+      if (onchain.freezeAuthority)
+        flags.push({ level: 'med', text: 'Freeze authority is ACTIVE on Solana — that wallet can freeze token accounts.' });
+    }
 
     // Risk penalty: flags must actually move the score, not just decorate it.
     const penalty = flags.reduce((s, f) => s + (f.level === 'high' ? 7 : 2), 0);
@@ -134,15 +150,16 @@
 
   function fmtUsd(v) {
     if (!Number.isFinite(v) || v === 0) return '$0';
+    const sign = v < 0 ? '-' : '';
     const abs = Math.abs(v);
-    if (abs >= 1e9) return '$' + (v / 1e9).toFixed(2) + 'B';
-    if (abs >= 1e6) return '$' + (v / 1e6).toFixed(2) + 'M';
-    if (abs >= 1e3) return '$' + (v / 1e3).toFixed(1) + 'K';
-    if (abs >= 1) return '$' + v.toFixed(2);
-    if (abs >= 0.01) return '$' + v.toFixed(4);
+    if (abs >= 1e9) return sign + '$' + (abs / 1e9).toFixed(2) + 'B';
+    if (abs >= 1e6) return sign + '$' + (abs / 1e6).toFixed(2) + 'M';
+    if (abs >= 1e3) return sign + '$' + (abs / 1e3).toFixed(1) + 'K';
+    if (abs >= 1) return sign + '$' + abs.toFixed(2);
+    if (abs >= 0.01) return sign + '$' + abs.toFixed(4);
     // Sub-cent long-tail prices: keep 3 significant figures, no exponent form.
     const decimals = Math.min(12, Math.ceil(-Math.log10(abs)) + 2);
-    return '$' + v.toFixed(decimals);
+    return sign + '$' + abs.toFixed(decimals);
   }
 
   function fmtPct(v) {
@@ -162,7 +179,7 @@
   // Markdown research report for one pool (+ optional on-chain verification).
   function buildReport(p, s, onchain) {
     const lines = [];
-    lines.push('# Longtail Scout report — ' + p.name);
+    lines.push('# Longtail Scout report — ' + String(p.name).replace(/\|/g, '\\|'));
     lines.push('');
     lines.push('Scout score: **' + s.score + '/100 (grade ' + grade(s.score) + ')** · DEX: ' + p.dex + ' · Pool: `' + p.poolAddress + '`');
     lines.push('Mint: `' + p.mint + '`');
