@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Longtail Scout — Solana long-tail research agent</title>
+<meta name="description" content="An AI-style research agent that scans Solana long-tail pools with CoinGecko onchain data, scores risk and opportunity, and verifies mints on Solana.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>◎</text></svg>">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">◎</div>
+    <div>
+      <h1>Longtail Scout</h1>
+      <p>Solana long-tail research agent · Data by CoinGecko API</p>
+    </div>
+  </div>
+  <div class="keybox">
+    <label for="apiKey">CoinGecko API key</label>
+    <div class="keyrow">
+      <input id="apiKey" type="password" placeholder="Paste your key — stored only in this browser" autocomplete="off">
+      <select id="keyType" title="Key type">
+        <option value="pro">Pro / Analyst</option>
+        <option value="demo">Demo (free)</option>
+      </select>
+      <button id="saveKey" class="btn primary">Connect</button>
+    </div>
+    <p class="hint" id="keyHint">No key? You are in <strong>Demo Mode</strong> with a bundled data snapshot. Get a free key at coingecko.com/en/api, paste it, and the agent scans live Solana pools.</p>
+  </div>
+</header>
+
+<main>
+  <section class="controls card">
+    <div class="tabs" role="tablist" aria-label="Scan mode">
+      <button class="tab active" data-mode="trending">🔥 Trending pools</button>
+      <button class="tab" data-mode="new">🌱 New pools</button>
+      <button class="tab" data-mode="megafilter">🐋 Top volume (megafilter)</button>
+      <button class="tab" data-mode="watchlist">⭐ Watchlist <span id="watchCount"></span></button>
+    </div>
+    <div class="filters">
+      <label>Min liquidity
+        <select id="minLiq">
+          <option value="0">Any</option>
+          <option value="10000">$10K+</option>
+          <option value="50000" selected>$50K+</option>
+          <option value="250000">$250K+</option>
+        </select>
+      </label>
+      <label>Sort by
+        <select id="sortBy">
+          <option value="score" selected>Scout score</option>
+          <option value="volume">24h volume</option>
+          <option value="liquidity">Liquidity</option>
+          <option value="change24h">24h change</option>
+          <option value="age">Newest pool</option>
+        </select>
+      </label>
+      <label class="search">Search
+        <input id="search" type="search" placeholder="symbol, name or mint…">
+      </label>
+      <button id="rescan" class="btn">↻ Rescan</button>
+    </div>
+    <p class="status" id="status" role="status">Loading…</p>
+  </section>
+
+  <section class="brief card" id="brief" aria-live="polite"></section>
+
+  <section id="results" class="grid" aria-live="polite"></section>
+  <p id="empty" class="empty" hidden>No pools match these filters. Loosen the liquidity floor or clear the search.</p>
+</main>
+
+<div id="drawer" class="drawer" hidden role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+  <div class="drawer-panel">
+    <button id="drawerClose" class="btn ghost close" aria-label="Close">✕</button>
+    <div id="drawerBody"></div>
+  </div>
+</div>
+
+<footer>
+  <p><strong>Data by CoinGecko API</strong> (onchain trending / new pools / megafilter, token info, OHLCV). On-chain verification via Solana public RPC (read-only — no wallet, no signing, no transactions).</p>
+  <p>Longtail Scout is a research aid, not financial advice. Long-tail tokens can go to zero; always verify the mint yourself.</p>
+</footer>
+
+<script src="logic.js"></script>
+<script src="sample-data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
